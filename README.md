@@ -4,6 +4,7 @@
 
 ## 当前入口
 
+- [OpenAI Agents SDK 分享讲稿](docs/openai-agents-sdk-talk.md)
 - [主笔记](notes_optimized.md)：分享主线及逐步补充的源码实验。
 - [最小 Agent 示例](hello_agent.py)：从本机忽略文件 `.openai-api-key` 读取 API Key，运行一次 Agent 并输出回答。
 - [天气请求与停止策略](experiments/weather_turn.py)：先观察两轮模型交互，再加 `--stop` 比较最终输出。运行步骤见主笔记开头的「自学路线」。
