@@ -168,7 +168,7 @@ print(greeting.final_output)
 
 **Runner.run() 是异步运行入口。** 这次调用启动了一次运行，称为一次 **Run**。代码中的 **await** 表示等待 Runner 返回结果。 [Runner.run 的输入与执行循环](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run.py#L279-L305)
 
-打印出来的问候语来自 **greeting.final_output**。这次运行由 Runner 接手了引入里手写的执行循环。接下来沿着顾客发来的“你好”，看看 Runner 在返回答复前做了哪些事。
+打印出来的问候语来自 **greeting.final_output**。这次运行由 Runner 接手了引入里手写的执行循环。接下来沿着顾客发来的“你好”，看看 Runner 在返回答复前做了哪些事，和SDK其他组件是怎么配合的。
 
 <a name="agent-loop-architecture"></a>
 
