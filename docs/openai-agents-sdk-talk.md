@@ -17,11 +17,11 @@ sequenceDiagram
     Model-->>Person: 我无法确定上海现在是否下雨。
 ```
 
-模型能理解问题，但没有实时数据，只能回答“我无法确定”。
+模型能理解问题，也能给出一个听起来合理的回答。但它没有查过实时天气——这个回答来自训练数据，或者只是根据问题生成的推测。**模型只知道训练数据里的世界；训练数据之外的信息，必须通过工具去取。**
 
 在请求里加上一个 **get_weather** 工具声明后，模型能返回一条工具调用请求：“请查一下上海”。**到这一步，天气查到了吗？**
 
-还没有。模型只给出了工具名和城市名；真正执行查询的是程序。查询结果还要交回模型，让它组织回答。把这几步写成简化的代码，就是一个循环。
+还没有。模型只给出了工具名和城市名；真正执行查询的是程序。查询结果还要交回模型，让它组织回答。第一轮，模型请求 `get_weather(上海)`，程序查出“晴”；第二轮，模型收到“晴”，回答“上海现在没下雨”。和刚才的推测不同，实际是晴天。把这几步写成简化的代码，就是一个循环。
 
 **天气查询的执行循环**
 
@@ -104,30 +104,32 @@ flowchart TB
     linkStyle default stroke:#65788C,stroke-width:1.4px
 ```
 
-- 要记住多轮对话的历史；
-- 要执行更多工具，甚至并行执行；
-- 工具可能失败、超时，或者模型反复请求同一个工具；
-- 任务要交给另一个 Agent 继续；
-- 修改订单这类操作，执行前需要审批。
+- **任务变长**：要记住多轮对话的历史；
+- **能力变多**：要执行更多工具，甚至并行执行；
+- **情况变复杂**：工具可能失败、超时，或者模型反复请求同一个工具；
+- **参与方变多**：任务要交给另一个 Agent 继续；
+- **操作有副作用**：修改订单这类操作，执行前需要审批。
 
-**这里有很多共性步骤：准备输入、执行工具、回填结果、决定下一步......** 把这些步骤封装起来，就是 **Agents SDK** 这类工具包。从 LangChain（2022）、LangGraph（2024）到 OpenAI Agents SDK（2025），这些框架对任务执行过程的组织方式各有侧重。
+这些需求各不相同，但落到实现上，循环里总有几步是重复的：准备输入、执行工具、回填结果、决定下一步。每加一种能力，手写循环就多一层分支；换一个业务，又要从头写一遍。**Agents SDK 的必要性就在这里：不是省几行代码，而是把每个 Agent 都要处理的循环逻辑统一收走，开发者只配置 Agent 和工具。** 从 LangChain（2022）、LangGraph（2024）到 OpenAI Agents SDK（2025），这些框架对任务执行过程的组织方式各有侧重。
 
-本次，我们从 OpenAI Agents SDK 讲起，主要关注这样一个问题：**一个任务怎样通过模型和工具持续执行？**
+围绕这个问题，这场分享分四部分展开。
 
 听完后，你应该能说清三件事：
 
 - Agent、模型、工具和 Runner 各自负责什么；
 - 沿一次运行记录，指出模型请求、工具执行和结果回传发生在哪里；
-- 解释任务为什么继续、交接、暂停或结束。
+- 解释任务为什么继续、交接、暂停、失败或结束。
+
+这里的运行记录，指一次运行留下的模型响应、工具调用与输出、最终答复或待审批项。
 
 ## 分享路线
 
 | 章节 | 主要内容 |
 | --- | --- |
-| **一、核心组件与运行架构** | 运行最小外卖客服示例，说明 Agent、模型、工具与 Runner 的职责，并结合架构图和运行记录说明它们如何协作。 |
-| **二、查单链路与源码** | 沿一次查单追踪模型请求、工具执行和结果回传，对照源码说明下一轮如何启动，并通过实验比较停止策略与工具错误处理。 |
+| **一、核心组件与运行架构** | 运行最小外卖客服示例，说明 Agent、模型、工具与 Runner 的职责；结合架构图讲清 Agent Loop 如何推进一轮，以及 RunResult 如何记录一次运行。 |
+| **二、查单链路与源码** | 沿一次查单追踪模型请求、工具执行和结果回传，对照源码说明下一轮如何启动，并通过实验比较停止策略与工具异常处理。 |
 | **三、运行控制** | 对照 NextStep 源码讲解继续、交接、暂停和结束的条件，以取消订单为例演示交接、审批和恢复。 |
-| **四、设计取舍与后续问题** | 总结 SDK 的默认行为、业务需要作出的决策，以及实验结论的适用范围，引出下一场的 LangGraph 显式工作流。 |
+| **四、设计取舍与后续问题** | 先用三组记录回顾本次链路，再总结 SDK 的默认行为、业务需要作出的决策，以及实验结论的适用范围，引出下一场的 LangGraph 显式工作流。 |
 
 ## 一、OpenAI Agents SDK 的核心组件与运行架构
 
@@ -233,19 +235,20 @@ flowchart TB
 
 图上画的是一轮。**只看屏幕上打印的一句问候语，能确定模型只调用了一次吗？**
 
-**RunResult 是应用观察一次运行的入口。** 上一节的 **greeting** 就是这个结果对象。要看最终答复、模型原始响应和 SDK 新增的运行项，可以分别读取下面三个字段。 [RunResult 的字段定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/result.py#L369-L384)[官方运行结果指南](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/docs/results.md#choose-the-right-result-surface)
+**RunResult 是应用观察一次运行的入口。** 在 1.1 运行“你好”时，Runner 返回了 **greeting**。当时那一格已经打印了最终答复。下面的观察格继续读取同一个结果，看看有几条模型响应、产生了哪些运行项，以及有没有停下来等审批。 [RunResult 的字段定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/result.py#L369-L384)[官方运行结果指南](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/docs/results.md#choose-the-right-result-surface)
 
-| 想知道什么 | 用本例的 greeting 读取 |
+| 想知道什么 | 用本例的greeting读取 |
 | --- | --- |
 | 顾客最终看到什么答复？ | **greeting.final_output** |
-| 本次收到了几条模型响应？每条返回了什么？ | **greeting.raw_responses** |
-| SDK 记录了哪些助手消息、工具调用和工具结果？ | **greeting.new_items** |
+| 收到了几条模型响应？ | **len(greeting.raw_responses)** |
+| 产生了哪些类型的运行项？ | **[item.type for item in greeting.new_items]** |
+| 有多少操作在等审批？ | **len(greeting.interruptions)** |
 
-在 Colab 运行打印“模型响应数”的代码格。 **len(greeting.raw_responses)** 得到 1，说明这次运行收到了一条模型响应。**greeting.new_items** 里有一条助手消息，和图中“直接答复”的路径对应。
+在 Colab 运行打印“模型响应数”的代码格。 这次观察到 **1 条模型响应**、**1 条助手消息（message_output_item）**、**0 个待审批事项**，与图中“直接答复并结束”的路径对应。
 
 **为什么要看两份记录？**　模型的一条响应可能包含多个工具请求，SDK 还会分别记录工具输出。因此，想数模型响应就看 **raw_responses**，想还原执行过程就看 **new_items**。
 
-Alright，饥饿的顾客问完“你好”，确认客服有回应后，紧接着问“我刚点的外卖到哪了？”。客服需要先从订单系统查到配送状态。给它加上查单工具，再用同样的方法看记录。**我们来看看SDK里具体发生了什么。**
+OK，饥饿的顾客问完“你好”，确认客服有回应后，紧接着问“我刚点的外卖到哪了？”。客服需要先从订单系统查到配送状态。给它加上查单工具，再用同样的方法看记录。**我们来看看SDK里具体发生了什么。**
 
 ## 二、Agent Loop 源码解析：一次查单请求的完整链路
 
@@ -266,13 +269,15 @@ lookup_result = await Runner.run(order_agent, "我的外卖 A17 到哪了？")
 顾客看到： 帮您查到了：商家已接单，骑手尚未取餐
 ```
 
-**怎样计算轮数？**　一次查单调用了两次模型，中间还执行了一次函数。查单函数本身算一轮吗？
-
-| 概念 | 含义 | 在源码里看哪里 |
-| --- | --- | --- |
-| **Run · 一次运行** | 从给定的 Agent 和输入开始处理任务。遇到审批时可以暂停，随后从保存的状态继续。 | **Runner.run()** 是入口 |
-| **Turn · 一轮** | 一次逻辑上的模型调用，加上 SDK 对这次响应的处理。执行本轮请求的工具也算在这一轮里。 | **run_single_turn()** |
-| **Agent Loop · 执行循环** | Runner 每轮读取下一步，决定继续、切换 Agent、暂停或结束。一次 Run 可以只走一轮。 | **AgentRunner._run_impl()** 中的外层循环 |
+> [!NOTE]
+>
+> **怎样计算轮数？**　一次查单调用了两次模型，中间还执行了一次函数。查单函数本身算一轮吗？
+>
+> | 概念 | 含义 | 在源码里看哪里 |
+> | --- | --- | --- |
+> | **Run · 一次运行** | 从给定的 Agent 和输入开始处理任务。遇到审批时可以暂停，随后从保存的状态继续。 | **Runner.run()** 是入口 |
+> | **Turn · 一轮** | 一次逻辑上的模型调用，加上 SDK 对这次响应的处理。执行本轮请求的工具也算在这一轮里。 | **run_single_turn()** |
+> | **Agent Loop · 执行循环** | Runner 每轮读取下一步，决定继续、切换 Agent、暂停或结束。一次 Run 可以只走一轮。 | **AgentRunner._run_impl()** 中的外层循环 |
 
 **对照两次实验。** “你好”和“查 A17”各启动了 1 次 Run。前者只有 1 条模型响应，后者有 2 条。查单函数执行了 1 次，算在第一轮里。**Runner 带上配送状态再次调用模型时，第二轮才开始。** [Runner 生命周期 · Turn 的边界](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/.agents/references/runner-lifecycle.md#turn-boundary)
 
@@ -301,13 +306,17 @@ sequenceDiagram
     participant C as 顾客
     participant R as Runner
     participant M as 模型（ScriptedModel）
-    participant T as lookup_order
+    box rgb(231, 246, 238) Function Tool
+        participant T as lookup_order
+    end
     participant O as 订单表 orders
 
     C->>R: 我的外卖 A17 到哪了？
     Note over R: Turn 1：准备当前 Agent 的指令、输入与工具声明
-    R->>M: 指令 + 用户输入 + lookup_order 声明
-    M-->>R: function_call lookup_order(order_id="A17")<br/>call_id = lookup_1
+    rect rgb(231, 246, 238)
+        R->>M: 指令 + 用户输入 + lookup_order 的工具声明
+        M-->>R: function_call lookup_order(order_id="A17")<br/>call_id = lookup_1
+    end
     R->>T: lookup_order(order_id="A17")
     T->>O: orders["A17"]
     O-->>T: 商家已接单，骑手尚未取餐
@@ -324,7 +333,9 @@ sequenceDiagram
 
 模型怎么知道查单要传什么参数？它返回一个工具名，程序又怎么找到要执行的 Python 函数？
 
-**Function Tool 是什么？**　SDK 用 **FunctionTool** 对象包装一个 Python 函数。它同时保存给模型看的工具声明和供程序执行的调用入口。小写的 **function_tool** 是创建这个对象的辅助函数。 [FunctionTool 字段定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L455-L480)
+> [!NOTE]
+>
+> **Function Tool ？**　OpenAI Agents SDK 用 **FunctionTool** 对象包装一个 Python 函数。它同时保存1）给模型看的工具声明和供程序执行的调用入口。小写的 **function_tool** 是创建这个对象的辅助函数。 [FunctionTool 字段定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L455-L480)
 
 ```mermaid
 flowchart TB
@@ -350,7 +361,7 @@ flowchart TB
 | **params_json_schema** | 用 JSON Schema 描述参数结构 | 必须传入字符串类型的 order_id |
 | **on_invoke_tool** | 供 SDK 在本地调用的入口 | 接收调用上下文和参数，调用查单函数 |
 
-**第一步，定义并注册工具。** 先看准备格里的原函数和创建工具对象的那一行。
+**第一步，定义并注册工具。** 先看Colab里“准备订单、工具和模拟模型”部分。
 
 ```python
 orders = {"A17": "商家已接单，骑手尚未取餐"}
@@ -394,7 +405,9 @@ print(json.dumps(lookup_tool.params_json_schema, ensure_ascii=False, indent=2))
 }
 ```
 
-对照函数签名和声明。函数名变成 **name**，函数说明变成 **description**，参数 **order_id: str** 对应 **string**，并列在 **required** 中。声明规定需要哪种参数，具体的订单号 **A17** 会出现在模型的调用请求里。 [tool.py · 用声明与调用入口构造函数工具](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L2873-L2878)
+![Python 原函数与工具声明对照](assets/lookup-order-comparison.png)
+
+声明规定需要哪种参数，具体的订单号 **A17** 会出现在模型的调用请求里。 [tool.py · 用声明与调用入口构造函数工具](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L2873-L2878)
 
 **第二步，区分工具声明和调用请求。** Runner 把可用的工具和参数要求告诉模型，模型返回这次想调用哪个工具、传什么参数。下面对照这次模拟模型的第一轮记录。
 
@@ -402,7 +415,7 @@ print(json.dumps(lookup_tool.params_json_schema, ensure_ascii=False, indent=2))
 | --- | --- |
 | **指令**　先查订单，再回复配送进度。<br>**用户输入**　我的外卖 A17 到哪了？<br>**工具声明**　可用工具 **lookup_order**，需要订单号 **order_id**。 | **工具名**　**lookup_order**<br>**参数**　**{"order_id":"A17"}**<br>**调用编号**　**lookup_1** |
 
-在 Colab 找到 代码格 [22]。打印的三项来自 **lookup_result.raw_responses[0]** 里的工具请求。此时还没查订单。**A17** 是订单号，**lookup_1** 是这次调用的编号，后续用来把工具结果对应回这条请求。
+在 Colab 找到 `request = lookup_result.raw_responses[``0``].output[``0``]` 行。打印的三项来自 **lookup_result.raw_responses[0]** 里的工具请求。此时还没查订单。**A17** 是订单号，**lookup_1** 是这次调用的编号，后续用来把工具结果对应回这条请求。
 
 **第三步，执行查单函数。** 上一步只看到模型提出查 A17 的请求。现在看程序有没有真的查到配送状态。
 
@@ -426,9 +439,9 @@ return await get_single_step_result_from_response( #把模型的原始响应处�
 
 ### 2.3 工具结果回传：上下文更新与下一轮调用
 
-在 2.2，我们从 **new_items** 看到了查单函数的返回值。接下来打开模型的第二次调用记录，看看 Runner 有没有把这条配送状态交回模型。
+查单函数刚刚返回了「商家已接单，骑手尚未取餐」。接下来打开第二次模型调用的输入，看看 Runner 有没有把这条配送状态交回模型。
 
-**模型第二轮收到了什么？**　在 Colab 运行打印“第二轮输入”的代码格，观察返回值和调用编号。
+**模型第二轮收到了什么？**　在 Colab 运行打印“第二轮：工具结果回传与上下文更新”的代码格，观察返回值和调用编号。
 
 ```text
 第二轮输入： function_call_output lookup_1 商家已接单，骑手尚未取餐
@@ -447,18 +460,24 @@ output_item: FunctionCallOutput = {
 
 **Runner 为什么会再调用一次模型？**　本例使用默认的工具结果处理策略。查单后，本轮返回 **NextStepRunAgain**，Runner 据此开始下一轮。SDK 把顾客原来的问题、模型发出的查单请求和查到的配送状态一起交给模型，由模型组织给顾客的回复。 [处理 NextStepRunAgain](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run.py#L2397-L2408) · [准备下一轮输入](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run_internal/run_loop.py#L2859-L2869)
 
-业务也可以用 Hooks 观察每次模型调用。**on_llm_start** 能看到本轮指令和输入，**on_llm_end** 能看到模型响应。 [生命周期回调定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/lifecycle.py#L18-L37)
+业务也可以用 Hooks 观察每次模型调用。**on_llm_start** 能看到本轮指令和输入，**on_llm_end** 能看到模型响应。可以运行 Colab 里的「可选：用 Hooks 打印两轮模型调用」，对照第一轮返回的查单请求和第二轮输入里的工具结果。 [生命周期回调定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/lifecycle.py#L18-L37)
 
 如果查单函数返回的文字已经可以直接给顾客看，Runner 也可以在工具执行后结束。下一节用同一个查单例子对比两种策略。
 
 ### 2.4 工具停止策略：何时把工具结果直接返回给用户？
 
-**tool_use_behavior** 是 Agent 上的配置，决定 SDK 如何使用函数工具的结果。这里比较两种内置策略。 [Agent 的工具停止策略](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/agent.py#L396-L409)
+> [!NOTE]
+>
+> **tool_use_behavior** 是 Agent 上的配置，决定 SDK 如何使用函数工具的结果。
+
+这里比较两种内置策略。 [Agent 的工具停止策略](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/agent.py#L396-L409)
 
 如果查单函数返回的文字已经可以直接展示给顾客，第二轮模型调用还有必要吗？ 回看 [1.2 运行图](#agent-loop-architecture)，两组都会执行查单工具，随后从 **NextStep** 分别走向“继续”和“结束”。我们保留相同的指令、订单、函数和第一轮工具请求，每组从同样的模拟模型脚本重新开始，只改变 **Agent** 的 **tool_use_behavior** 配置：
 
 - **run_llm_again**：工具执行后，将结果交回模型。这是默认策略。
 - **stop_on_first_tool**：在本例中，将首个函数工具的结果直接作为最终输出。
+
+在Colab 运行练习本“停止策略对照”小节的对照单元格，两组会分别创建同一脚本的模拟模型并查询同一笔订单。直接比较两行结果中的函数执行次数、模型调用次数和最终输出即可。 [官方工具停止策略示例](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/examples/agent_patterns/forcing_tool_use.py)
 
 | 实跑观察 | **run_llm_again** | **stop_on_first_tool** |
 | --- | --- | --- |
@@ -469,15 +488,17 @@ output_item: FunctionCallOutput = {
 
 **两组都完成了查单。改变的是最终答复由谁产生。** 默认策略允许模型解释工具结果，或者结合其他信息继续处理；直接结束可以省去一次模型调用，前提是应用愿意把该工具的返回值直接交给用户。假如工具返回的是内部状态码而非顾客能读懂的文字，这个取舍就会不同。
 
-运行练习本“停止策略对照”小节的对照单元格，两组会分别创建同一脚本的模拟模型并查询同一笔订单。直接比较两行结果中的函数执行次数、模型调用次数和最终输出即可。 [官方工具停止策略示例](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/examples/agent_patterns/forcing_tool_use.py)
-
 ### 2.5 工具异常处理：错误交给模型，还是抛给应用？
 
 查单函数执行失败，模型还有机会回复顾客吗？
 
-**failure_error_function** 配在函数工具上。它决定如何把执行异常转成模型可以读取的工具结果。默认处理器返回一条通用错误消息。也可以提供自定义处理器，或设为 **None** 让异常传给应用。 [工具失败处理器的调用位置](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L2100-L2109)
+> [!NOTE]
+>
+> **failure_error_function** 配在函数工具上。它决定如何把执行异常转成模型可以读取的工具结果。默认处理器返回一条通用错误消息。也可以提供自定义处理器，或设为 **None** 让异常传给应用。[工具失败处理器的调用位置](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L2100-L2109)
 
 **实验 A · 默认处理。** 换成不存在的订单号 A99，参数格式仍然正确。函数开始执行，读取订单字典时才遇到错误。
+
+打开Colab 3.5 工具执行失败：错误交给模型，还是抛给应用？
 
 ```python
 def reply_after_tool_error(call):
@@ -541,6 +562,70 @@ Runner.run 抛出： UserError Error running tool lookup_order: 'A99'
 本例的异常发生在函数执行中。练习本的课后扩展把参数改成错误类型，可以对照函数入口日志，判断错误发生在参数校验阶段还是函数体内。下一章看另一种情况，参数有效，程序还要等顾客确认才可以执行。
 
 ## 三、运行控制：继续、交接、暂停与结束
+
+这一章沿同一笔取消订单展开。图中的查询、交接和审批，最终都会落到 Runner 对下一步的判断：继续、交接、暂停还是结束。
+
+**外卖客服 · 从查单到取消**
+
+```mermaid
+flowchart TB
+    subgraph QUERY["① 查询配送进度"]
+        direction TB
+        Q["顾客：我刚点的外卖到哪了？"] --> T["客服 Agent 请求查询"]
+        T -->|"并行"| O["查订单状态"]
+        T -->|"并行"| L["查骑手位置和预计送达时间"]
+        O --> J["汇总两路结果"]
+        L --> J
+        J --> R{"有足够的信息吗？"}
+        R -->|"信息齐全"| A["把查询结果交回模型，回复配送进度"]
+        R -->|"部分查询失败或超时，可重试"| B["只重查失败项，限制重试次数"]
+        B --> J
+        R -->|"仍缺信息或重复请求达到上限"| C["说明已确认的进度和查不到的信息"]
+    end
+
+    subgraph HANDOFF["② 接着取消同一笔订单"]
+        direction TB
+        F["顾客：那帮我取消吧"] --> S["从对话历史找到刚才的订单"]
+        S --> H["客服 Agent 将订单和上下文交给售后 Agent"]
+        H --> V{"售后查订单状态与取消规则<br/>这笔订单可以取消吗？"}
+        V -->|"不可取消"| X["说明原因，结束本次取消请求"]
+        V -->|"可以取消"| P["保存订单与待执行的取消请求<br/>暂停并等待审批"]
+    end
+
+    subgraph APPROVAL["③ 审批后如何处理"]
+        direction TB
+        D{"收到什么审批结果？"}
+        D -->|"尚未决定"| W["保持暂停"]
+        D -->|"拒绝"| N["恢复运行，告知顾客订单保留"]
+        D -->|"同意"| E["恢复运行，调用取消工具"]
+        E --> K{"取消结果是否明确？"}
+        K -->|"明确"| Y["向顾客反馈取消结果"]
+        K -->|"超时，结果未知"| U["先查订单当前状态，再给出答复"]
+    end
+
+    A --> F
+    C --> F
+    P --> D
+
+    classDef customer fill:#F4F6FA,stroke:#B2C0CF,color:#293E54
+    classDef work fill:#EAF3FF,stroke:#7398C5,color:#1F426A
+    classDef decision fill:#FFFFFF,stroke:#7398C5,color:#1F426A
+    classDef approval fill:#FFF4E4,stroke:#C38A4F,color:#613E1D
+    classDef fallback fill:#F6F7FA,stroke:#8996A8,stroke-dasharray:4 3,color:#43566B
+    classDef outcome fill:#EDF6F1,stroke:#82A797,color:#244C3E
+
+    class Q,F customer
+    class T,O,L,J,S,H,E work
+    class R,V,K decision
+    class P,D,W approval
+    class B,C,U fallback
+    class A,X,N,Y outcome
+
+    style QUERY fill:#F7FAFF,stroke:#B8CBE3,color:#274766
+    style HANDOFF fill:#F7FAFF,stroke:#B8CBE3,color:#274766
+    style APPROVAL fill:#FFFCF6,stroke:#D9BD96,color:#613E1D
+    linkStyle default stroke:#65788C,stroke-width:1.4px
+```
 
 ### 3.1 NextStep 与外层循环的分支处理
 
@@ -655,7 +740,7 @@ finished = await Runner.run(front_desk, state)
 
 ### 4.1 本场回顾：用三组记录检验理解
 
-第一章讲了 Agent、模型、工具和 Runner 的分工。下面三组记录用来回顾查单链路，以及运行在什么情况下继续、交接、暂停或结束。
+第一章讲了 Agent、模型、工具和 Runner 的分工。下面三组记录用来回顾查单链路，以及运行在什么情况下继续、交接、暂停或结束；工具失败的两条路径已经在 2.5 对照过。
 
 | 看到的记录 | 可以得出的判断 |
 | --- | --- |
