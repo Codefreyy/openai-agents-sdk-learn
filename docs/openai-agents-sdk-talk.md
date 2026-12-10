@@ -563,110 +563,30 @@ Runner.run 抛出： UserError Error running tool lookup_order: 'A99'
 
 ## 三、运行控制：继续、交接、暂停与结束
 
-这一章沿同一笔取消订单展开。图中的查询、交接和审批，最终都会落到 Runner 对下一步的判断：继续、交接、暂停还是结束。
+前面查到，A17 已接单，骑手尚未取餐。顾客接着说：“那帮我取消吧。”这个客服系统有两条业务规则：取消订单由售后处理，修改订单前要让顾客确认。沿着这笔订单，我们先看谁接手，再看订单什么时候真的改变，最后回到 Runner 源码解释这两个转折。
 
-**外卖客服 · 从查单到取消**
+### 3.1 Handoff：前台怎样把取消请求交给售后？
 
-```mermaid
-flowchart TB
-    subgraph QUERY["① 查询配送进度"]
-        direction TB
-        Q["顾客：我刚点的外卖到哪了？"] --> T["客服 Agent 请求查询"]
-        T -->|"并行"| O["查订单状态"]
-        T -->|"并行"| L["查骑手位置和预计送达时间"]
-        O --> J["汇总两路结果"]
-        L --> J
-        J --> R{"有足够的信息吗？"}
-        R -->|"信息齐全"| A["把查询结果交回模型，回复配送进度"]
-        R -->|"部分查询失败或超时，可重试"| B["只重查失败项，限制重试次数"]
-        B --> J
-        R -->|"仍缺信息或重复请求达到上限"| C["说明已确认的进度和查不到的信息"]
-    end
+**先把职责写进配置。** 在这个例子里，前台可以查单，也可以把顾客交给售后；只有售后能请求取消。下面摘出准备格中的三处配置，省略模型脚本等参数。
 
-    subgraph HANDOFF["② 接着取消同一笔订单"]
-        direction TB
-        F["顾客：那帮我取消吧"] --> S["从对话历史找到刚才的订单"]
-        S --> H["客服 Agent 将订单和上下文交给售后 Agent"]
-        H --> V{"售后查订单状态与取消规则<br/>这笔订单可以取消吗？"}
-        V -->|"不可取消"| X["说明原因，结束本次取消请求"]
-        V -->|"可以取消"| P["保存订单与待执行的取消请求<br/>暂停并等待审批"]
-    end
+```python
+@function_tool(needs_approval=True)
+def cancel_order(order_id: str) -> str:
+    """取消指定的外卖订单，需要顾客确认。"""
+    print("进入取消函数：", order_id)
+    orders[order_id] = "已取消"
+    return orders[order_id]
 
-    subgraph APPROVAL["③ 审批后如何处理"]
-        direction TB
-        D{"收到什么审批结果？"}
-        D -->|"尚未决定"| W["保持暂停"]
-        D -->|"拒绝"| N["恢复运行，告知顾客订单保留"]
-        D -->|"同意"| E["恢复运行，调用取消工具"]
-        E --> K{"取消结果是否明确？"}
-        K -->|"明确"| Y["向顾客反馈取消结果"]
-        K -->|"超时，结果未知"| U["先查订单当前状态，再给出答复"]
-    end
-
-    A --> F
-    C --> F
-    P --> D
-
-    classDef customer fill:#F4F6FA,stroke:#B2C0CF,color:#293E54
-    classDef work fill:#EAF3FF,stroke:#7398C5,color:#1F426A
-    classDef decision fill:#FFFFFF,stroke:#7398C5,color:#1F426A
-    classDef approval fill:#FFF4E4,stroke:#C38A4F,color:#613E1D
-    classDef fallback fill:#F6F7FA,stroke:#8996A8,stroke-dasharray:4 3,color:#43566B
-    classDef outcome fill:#EDF6F1,stroke:#82A797,color:#244C3E
-
-    class Q,F customer
-    class T,O,L,J,S,H,E work
-    class R,V,K decision
-    class P,D,W approval
-    class B,C,U fallback
-    class A,X,N,Y outcome
-
-    style QUERY fill:#F7FAFF,stroke:#B8CBE3,color:#274766
-    style HANDOFF fill:#F7FAFF,stroke:#B8CBE3,color:#274766
-    style APPROVAL fill:#FFFCF6,stroke:#D9BD96,color:#613E1D
-    linkStyle default stroke:#65788C,stroke-width:1.4px
+after_sales = Agent(name="外卖售后", tools=[cancel_order], model=...)
+front_desk = order_agent.clone(
+    handoffs=[handoff(after_sales, tool_name_override="transfer_to_after_sales")],
+    model=...,
+)
 ```
 
-### 3.1 NextStep 与外层循环的分支处理
+**Handoff（交接）会换掉当前处理任务的 Agent。** 前台模型可以请求已登记的交接动作 **transfer_to_after_sales**。Runner 接到请求，就把当前 Agent 换成售后。下一轮调用模型时，用的是售后的指令和工具。这就是后面为什么能请求 **cancel_order**。本实验用 ScriptedModel 预设模型提出哪些请求；切换 Agent、等待审批和调用函数都由 SDK 实际处理。 [Runner 切换当前 Agent](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run.py#L2386-L2397)
 
-查单实验走过“继续”和“结束”。现在顾客说“那帮我取消吧”。取消由售后处理，还需要顾客确认。Runner 根据什么切换客服，又在哪里停下来？
-
-**NextStep 是什么？**　SDK 处理完一轮响应后，把下一步写入 **SingleStepResult.next_step**。外层循环读取这个字段，决定接下来的动作。上一节实验 B 中异常直接抛给了应用，下面的四种信号适用于单轮正常返回的情况。 [四种信号与 SingleStepResult 的定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run_internal/run_steps.py#L163-L208)
-
-| 内部信号 | 外层 Runner 的动作 | 本次分享中的例子 |
-| --- | --- | --- |
-| **NextStepRunAgain** | 保留当前 Agent，进入下一轮 | 查单后由当前客服组织答复 |
-| **NextStepHandoff** | 切换当前 Agent，继续运行 | 从前台转给外卖售后 |
-| **NextStepInterruption** | 返回含待审批事项的 RunResult，应用可据此取得 RunState | 售后准备取消订单，等待顾客确认 |
-| **NextStepFinalOutput** | 完成收尾并返回最终结果 | 交付模型答复，或按停止策略交付工具结果 |
-
-模型响应是判断依据之一，工具配置和当前状态也会影响走向。同样是模型请求调用函数，查单可以立即执行，取消订单却可能先返回待审批事项。 [Runner 生命周期 · 四类 NextStep](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/.agents/references/runner-lifecycle.md#step-state-machine)
-
-一次取消任务可以跨两次 **Runner.run()** 调用。应用先发起任务并收到待审批结果，再用记录了审批决定的 **RunState** 恢复同一次 Run。恢复动作本身不会额外消耗一个 Turn。
-
-```mermaid
-flowchart TB
-    A["顾客：那请帮我取消 A17"] --> B["应用启动取消任务<br/>当前 Agent：前台客服"]
-    B -->|"模型请求 transfer_to_after_sales<br/>NextStepHandoff：切换当前 Agent"| C["外卖售后接管<br/>可用工具：cancel_order"]
-    C -->|"模型请求 cancel_order(A17)<br/>该工具 needs_approval=True"| D["NextStepInterruption<br/>Runner 返回含 interruptions 的 RunResult"]
-    D --> S["应用调用 pending.to_state() 取得 RunState<br/>用 approve 或 reject 记录顾客决定"]
-    S --> Q["应用调用 Runner.run(front_desk, state)<br/>从售后的待审批处恢复同一次 Run"]
-    Q -->|"同意"| E["执行 cancel_order<br/>订单状态变为已取消"]
-    Q -->|"拒绝"| F["跳过 cancel_order<br/>订单保持原状态"]
-    E -->|"NextStepRunAgain"| G["售后再次调用模型<br/>生成最终回复"]
-    F -->|"NextStepRunAgain"| G
-    G -->|"NextStepFinalOutput"| H["Runner 返回 RunResult<br/>应用读取 final_output"]
-
-    style D fill:#D6EFEA,stroke:#28766D,stroke-width:2px,color:#154B46
-    style E fill:#F3F8FA,stroke:#8DA7B2,color:#244451
-    style F fill:#F6F7F8,stroke:#A8B1BA,color:#485563
-```
-
-### 3.2 Handoff：当前 Agent 的切换
-
-**Handoff 把同一次 Run 的处理权交给目标 Agent。** 模型提出交接请求后，SDK 把当前 Agent 切换为目标 Agent。下一轮调用模型时，Runner 使用接手方的指令和工具。 [Runner 切换当前 Agent](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run.py#L2386-L2397)
-
-**回到 A17。** 查单已经结束。应用把查单历史和新的取消请求交给前台，启动一次新的 Run。前台的 **handoffs** 里登记了售后，只有售后配置了 **cancel_order**。
+**发起取消任务。** 上一次查单已经结束。应用用 **to_input_list()** 取出那次对话的输入和运行项，再加上顾客的新消息。这样新任务知道“那请帮我取消”指的是哪笔订单。[Colab 3.1 · 配置客服并发起取消](https://colab.research.google.com/github/Codefreyy/openai-agents-sdk-learn/blob/main/%E5%A4%96%E5%8D%96%E5%AE%A2%E6%9C%8D-Agent%E5%BE%AA%E7%8E%AF.ipynb#scrollTo=s4-2)
 
 ```python
 history = lookup_result.to_input_list() + [
@@ -675,42 +595,32 @@ history = lookup_result.to_input_list() + [
 pending = await Runner.run(front_desk, history)
 ```
 
-从返回的 **pending.new_items** 中，可以读到四条记录：
+第一次调用返回了 **pending**。把 **pending.new_items** 中的运行项按出现顺序排开，可以读出交接前后分别发生了什么。
 
 ```text
 handoff_call_item → handoff_output_item → tool_call_item → tool_approval_item
 ```
 
-**前两项记录交接。** 前台模型提出请求，SDK 完成交接。第三项记录售后模型提出的取消请求，第四项记录这次调用需要审批。
+**前两项**分别记录前台提出交接、SDK 完成交接。**后两项**记录售后提出取消工具请求、SDK 将这次请求列为待审批。到这里，我们知道售后接手了，也知道它想做什么。那订单现在是什么状态？
 
-看到 **handoff_output_item**，可以确认售后已接手。要判断 A17 是否真的取消，还要看审批之后的函数执行记录和订单状态。
+### 3.2 工具审批：取消请求怎样暂停和恢复？
 
-### 3.3 工具审批：执行前暂停、决策与恢复
-
-**工具审批把“提出调用”和“获准执行”分成两步。** 对需要审批的函数工具，SDK 在执行前暂停，把待审批事项交给应用。应用负责取得决定并恢复运行。下面用 **needs_approval=True** 给取消函数开启审批。
-
-```python
-@function_tool(needs_approval=True)
-def cancel_order(order_id: str) -> str:
-    """取消指定订单，需要顾客确认。"""
-    print("进入取消函数：", order_id)
-    orders[order_id] = "已取消"
-    return orders[order_id]
-```
-
-**needs_approval=True** 要求在函数实际执行前取得审批。售后已经请求取消，但顾客尚未确认，此时运行结果为：
+先查两样东西：**pending.interruptions** 里哪项操作正在等确认，以及订单表里 A17 的当前值。一次 **Runner.run()** 可以在这里先返回，让应用把决定权交给顾客。
 
 ```text
 等待确认： 外卖售后 cancel_order {"order_id":"A17"}
 审批前： 商家已接单，骑手尚未取餐
 ```
 
-**Runner.run(...) 已经返回给应用，顾客的取消任务仍停在审批处。** 真正的产品可以根据 **pending.interruptions** 展示确认按钮。练习用布尔值 **approve** 表示顾客做出的决定：
+为什么已经出现了 **cancel_order**，订单却仍然是“商家已接单，骑手尚未取餐”？因为开发者在工具上设置了 **needs_approval=True**。Runner 在进入函数体之前停下，返回待审批的工具名和参数。产品可以据此展示“确认取消 A17？”；练习中用 **approve** 表示顾客的选择。
+
+**恢复这笔任务要传回什么？** 应用先用 **pending.to_state()** 取得运行状态，其中保存了当前的售后 Agent 和那条尚未执行的工具请求。**state.approve(...)** 或 **state.reject(...)** 把决定记进状态。等应用再次调用 Runner，SDK 才据此执行或跳过函数。 [Colab 3.2 · 查看待审批项，选择同意或拒绝](https://colab.research.google.com/github/Codefreyy/openai-agents-sdk-learn/blob/main/%E5%A4%96%E5%8D%96%E5%AE%A2%E6%9C%8D-Agent%E5%BE%AA%E7%8E%AF.ipynb#scrollTo=s4-3)
 
 ```python
 approval = pending.interruptions[0]
 state = pending.to_state()
 
+approve = True  # 改为 False 可对照拒绝分支
 if approve:
     state.approve(approval)
 else:
@@ -719,14 +629,9 @@ else:
 finished = await Runner.run(front_desk, state)
 ```
 
-**两次调用 Runner.run()，怎样区分发起与恢复？**　看第二个参数。由 **pending.to_state()** 创建的运行状态保留了已经接手的售后和待审批的工具请求。恢复时，Runner 先处理这次待审批调用，再决定是否发起下一轮模型调用。 [RunResult 如何生成 RunState](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/result.py#L606-L653) · [Runner 生命周期 · 中断恢复的边界](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/.agents/references/runner-lifecycle.md#turn-boundary)
+对照两次调用的第二个参数：**history** 是对话历史加上一条新请求，让前台开始取消任务；**state** 是同一笔取消任务的执行现场。恢复时即使第一个参数仍写 **front_desk**，Runner 也能从状态里找回已接手的售后，接着处理原来的工具请求。 [RunResult 如何生成 RunState](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/result.py#L606-L653) · [Runner 生命周期 · 中断恢复的边界](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/.agents/references/runner-lifecycle.md#turn-boundary)
 
-| 传给 Runner 的输入 | 包含什么 | 接下来发生什么 |
-| --- | --- | --- |
-| **history · 输入列表** | 查单历史和新的取消请求 | 启动新的取消任务，从前台客服开始 |
-| **state · RunState** | 暂停时的执行状态和本次审批决定 | 继续同一次取消任务，由售后处理待审批调用 |
-
-**对照同意和拒绝。** 两组都从“商家已接单，骑手尚未取餐”开始。先看是否打印“进入取消函数”，再核对订单状态。
+**两次独立实验都从同一个订单状态开始。** 想试另一个决定，从 3.1 的「准备售后与交接配置」格重新运行，让订单和模拟模型回到起点，再修改 **approve**。观察有没有打印“进入取消函数”，并核对订单表。
 
 | 实跑观察 | 顾客同意取消 | 顾客拒绝取消 |
 | --- | --- | --- |
@@ -734,7 +639,64 @@ finished = await Runner.run(front_desk, state)
 | 订单最终状态 | 已取消 | 商家已接单，骑手尚未取餐 |
 | 顾客看到的回复 | A17 已取消。 | 好的，保留您的订单。 |
 
-查单时容易被看成一个动作的过程，在这里被清楚地分成了三个时点：**模型提出调用 → 程序判断是否允许执行 → 业务函数产生实际效果。** 要核实取消有没有发生，可以先看函数执行记录，再看订单表的最终状态。 [工具执行生命周期 · 执行前规划与审批](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/.agents/references/tool-execution-lifecycle.md#plan-before-side-effects)
+现在把代码放回时间线上。上下两个框代表两次 **Runner.run()** 调用，中间留给顾客作决定。只有标着 Turn 的三个节点调用了模型。
+
+```mermaid
+flowchart TB
+    subgraph FIRST["第一次调用 · Runner.run(front_desk, history)"]
+        A["Turn 1 · 前台模型请求交给售后"] --> B["Turn 2 · 售后模型请求 cancel_order(A17)"]
+        B --> P["返回 pending · 等待顾客确认<br/>取消函数尚未执行"]
+    end
+    P --> S["两次调用之间 · 应用取得顾客的决定<br/>state = pending.to_state()<br/>用 approve 或 reject 记录决定"]
+    subgraph SECOND["第二次调用 · Runner.run(front_desk, state)"]
+        Q{"继续处理 Turn 2 的取消请求<br/>顾客的决定是什么？"}
+        Q -->|"同意"| E["执行取消函数，得到订单状态"]
+        Q -->|"拒绝"| F["跳过取消函数，记录拒绝结果"]
+        E --> G["Turn 3 · 售后模型收到处理结果，生成答复"]
+        F --> G
+        G --> H["返回 finished · 应用读取 final_output"]
+    end
+    S --> Q
+    classDef turn fill:#E3EFFA,stroke:#527EA7,color:#163851
+    class A,B,G turn
+    style FIRST fill:#F6F9FC,stroke:#9AAEC1
+    style SECOND fill:#F4FAF7,stroke:#86AA99
+```
+
+**怎样数 Turn？** 图中三个蓝色框各对应一次模型调用。恢复时，售后模型已经在 Turn 2 提出了取消请求，Runner 只需按审批决定执行或跳过函数。等 Runner 把处理结果交给售后模型，请它组织答复时，才进入 Turn 3。两条审批分支实跑的计数相同：前台模型 1 次，售后模型 2 次。
+
+### 3.3 NextStep：Runner 怎样决定下一步？
+
+回看刚才的分工：模型提出交给谁、调用哪个工具，程序依据配置切换 Agent 或等待审批。SDK 怎样把这些情况交给同一个循环处理？
+
+**NextStep 是 SDK 在单轮处理完后给外层循环的信号。** 单轮代码把结果写进 **SingleStepResult.next_step**，**AgentRunner._run_impl()** 读取它，决定换谁、是否再走一轮、何时把控制权还给应用。下面是四个分支的简化读法，省略了校验、保存状态和收尾逻辑。 [四种信号与 SingleStepResult 的定义](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run_internal/run_steps.py#L163-L208)
+
+```python
+# 伪代码：省略上下文更新、校验与收尾
+while True:
+    turn_result = await run_single_turn(...)
+    step = turn_result.next_step
+    if isinstance(step, NextStepHandoff):
+        current_agent = step.new_agent
+        continue
+    if isinstance(step, NextStepInterruption):
+        return result_with_pending_approvals
+    if isinstance(step, NextStepRunAgain):
+        continue
+    if isinstance(step, NextStepFinalOutput):
+        return final_result
+```
+
+| 内部信号 | 外层 Runner 的动作 | 本次分享中的例子 |
+| --- | --- | --- |
+| **NextStepRunAgain** | 保留当前 Agent，进入下一轮 | 查单后由当前客服组织答复 |
+| **NextStepHandoff** | 切换当前 Agent，继续运行 | 从前台转给外卖售后 |
+| **NextStepInterruption** | 返回含待审批事项的 RunResult，应用可据此取得 RunState | 售后准备取消订单，等待顾客确认 |
+| **NextStepFinalOutput** | 完成收尾并返回最终结果 | 交付模型答复，或按停止策略交付工具结果 |
+
+回到 A17：查单工具返回配送状态后，Runner 带着结果继续；前台请求交接后，Runner 切换 Agent；售后请求取消时，审批配置让 Runner 暂停；恢复后，售后根据处理结果给出答复，Runner 结束。业务代码可以在运行记录里看到这些动作留下的痕迹，表中的四个名称则来自 SDK 内部源码。2.5 中直接抛给应用的异常走的是异常路径。 [Colab 3.3 · 核对取消任务的模型轮次](https://colab.research.google.com/github/Codefreyy/openai-agents-sdk-learn/blob/main/%E5%A4%96%E5%8D%96%E5%AE%A2%E6%9C%8D-Agent%E5%BE%AA%E7%8E%AF.ipynb#scrollTo=inspect-cancel-run) · [Runner 处理暂停、交接和继续的源码](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run.py#L2273-L2400) · [Runner 生命周期 · 四类 NextStep](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/.agents/references/runner-lifecycle.md#step-state-machine)
+
+**这套设计把两类决定放在了不同的位置。** “只有售后能取消、执行前须经顾客确认”由开发者写进 Agent 和工具配置。“切换后用谁的工具、暂停时保留什么、恢复后从哪儿继续”由 Runner 统一处理。判断业务动作有没有完成，最终还要看取消函数的执行记录和订单状态。下一章用这些证据回顾 SDK 的默认行为与业务选择。 [工具执行生命周期 · 执行前规划与审批](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/.agents/references/tool-execution-lifecycle.md#plan-before-side-effects)
 
 ## 四、设计取舍、验证边界与后续问题
 
