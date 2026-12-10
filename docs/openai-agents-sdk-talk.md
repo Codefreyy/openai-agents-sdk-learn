@@ -244,7 +244,7 @@ flowchart TB
 | 产生了哪些类型的运行项？ | **[item.type for item in greeting.new_items]** |
 | 有多少操作在等审批？ | **len(greeting.interruptions)** |
 
-在 Colab 运行打印“模型响应数”的代码格。 这次观察到 **1 条模型响应**、**1 条助手消息（message_output_item）**、**0 个待审批事项**，与图中“直接答复并结束”的路径对应。
+在 Colab 运行「观察 RunResult」代码格。 这次观察到 **1 条模型响应**、**1 条助手消息（message_output_item）**、**0 个待审批事项**，与图中“直接答复并结束”的路径对应。
 
 **为什么要看两份记录？**　模型的一条响应可能包含多个工具请求，SDK 还会分别记录工具输出。因此，想数模型响应就看 **raw_responses**，想还原执行过程就看 **new_items**。
 
@@ -254,7 +254,7 @@ OK，饥饿的顾客问完“你好”，确认客服有回应后，紧接着问
 
 ### 2.1 Run、Turn 与 Agent Loop 的关系
 
-在 Colab 先运行“准备订单、工具和模拟模型”，再运行下一格发起查单。准备格给 **order_agent** 配上查单工具，并让模拟模型在第一轮提出查单请求。和“你好”的例子一样，应用只调用一次 **Runner.run()**。
+在 Colab 先运行「准备订单、工具和模型」，再运行「发起查单」。准备格给 **order_agent** 配上查单工具，并让模拟模型在第一轮提出查单请求。和“你好”的例子一样，应用只调用一次 **Runner.run()**。
 
 ```python
 lookup_result = await Runner.run(order_agent, "我的外卖 A17 到哪了？")
@@ -376,7 +376,7 @@ lookup_tool = function_tool(lookup_order)
 
 **lookup_order** 负责查订单。最后一行创建工具对象 **lookup_tool**，准备格再通过 **tools=[lookup_tool]** 把它注册给 **order_agent**。到这里，客服已经具备查单能力，具体要查哪笔订单由本次请求给出。
 
-在 Colab 运行“从工具声明到业务函数执行”下面的两格。第一格用 Python 的 getsource 显示函数源码，第二格打印工具声明。
+在 Colab 依次运行 2.2 的「查看查单函数源码」和「查看工具声明」。
 
 ```python
 import json
@@ -415,11 +415,11 @@ print(json.dumps(lookup_tool.params_json_schema, ensure_ascii=False, indent=2))
 | --- | --- |
 | **指令**　先查订单，再回复配送进度。<br>**用户输入**　我的外卖 A17 到哪了？<br>**工具声明**　可用工具 **lookup_order**，需要订单号 **order_id**。 | **工具名**　**lookup_order**<br>**参数**　**{"order_id":"A17"}**<br>**调用编号**　**lookup_1** |
 
-在 Colab 找到 `request = lookup_result.raw_responses[``0``].output[``0``]` 行。打印的三项来自 **lookup_result.raw_responses[0]** 里的工具请求。此时还没查订单。**A17** 是订单号，**lookup_1** 是这次调用的编号，后续用来把工具结果对应回这条请求。
+在 Colab 运行「查看第一轮的工具请求」代码格。打印的三项来自 **lookup_result.raw_responses[0]** 里的工具请求。此时还没查订单。**A17** 是订单号，**lookup_1** 是这次调用的编号，后续用来把工具结果对应回这条请求。
 
 **第三步，执行查单函数。** 上一步只看到模型提出查 A17 的请求。现在看程序有没有真的查到配送状态。
 
-刚才运行查单时，日志里的“进入查询函数：A17”说明程序已经进入了函数。接着运行 Colab 里打印“执行记录”和“工具返回”的代码格，能从 **new_items** 读到函数的返回值“商家已接单，骑手尚未取餐”。
+刚才运行查单时，日志里的“进入查询函数：A17”说明程序已经进入了函数。接着运行 Colab 的「查看工具执行结果」代码格，能从 **new_items** 读到函数的返回值“商家已接单，骑手尚未取餐”。
 
 这次查单可以理解为执行 **lookup_order(order_id="A17")**。SDK 按请求里的工具名找到注册好的工具，把 JSON 里的订单号解析并校验后传给原函数。原函数从模拟订单表中读出配送状态。 [按工具名查找已注册工具](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/run_internal/turn_resolution.py#L3804-L3805) · [解析参数与调用原函数](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L2780-L2832) · [调用函数工具](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/src/agents/tool.py#L2287-L2289)
 
@@ -441,7 +441,7 @@ return await get_single_step_result_from_response( #把模型的原始响应处�
 
 查单函数刚刚返回了「商家已接单，骑手尚未取餐」。接下来打开第二次模型调用的输入，看看 Runner 有没有把这条配送状态交回模型。
 
-**模型第二轮收到了什么？**　在 Colab 运行打印“第二轮：工具结果回传与上下文更新”的代码格，观察返回值和调用编号。
+**模型第二轮收到了什么？**　在 Colab 运行「查看模型第二轮的输入」代码格，观察返回值和调用编号。
 
 ```text
 第二轮输入： function_call_output lookup_1 商家已接单，骑手尚未取餐
@@ -477,7 +477,7 @@ output_item: FunctionCallOutput = {
 - **run_llm_again**：工具执行后，将结果交回模型。这是默认策略。
 - **stop_on_first_tool**：在本例中，将首个函数工具的结果直接作为最终输出。
 
-在Colab 运行练习本“停止策略对照”小节的对照单元格，两组会分别创建同一脚本的模拟模型并查询同一笔订单。直接比较两行结果中的函数执行次数、模型调用次数和最终输出即可。 [官方工具停止策略示例](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/examples/agent_patterns/forcing_tool_use.py)
+在 Colab 运行「停止策略对照」代码格，两组会分别创建同一脚本的模拟模型并查询同一笔订单。直接比较两行结果中的函数执行次数、模型调用次数和最终输出即可。 [官方工具停止策略示例](https://github.com/openai/openai-agents-python/blob/17d994bd3045dae71acda676a4ef4762ed8ecd94/examples/agent_patterns/forcing_tool_use.py)
 
 | 实跑观察 | **run_llm_again** | **stop_on_first_tool** |
 | --- | --- | --- |
